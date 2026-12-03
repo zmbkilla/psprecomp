@@ -29,6 +29,14 @@ else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# --- crypto shared by the runtime and the recompiler -----------------------------
+
+add_library(psprecomp_crypto STATIC
+    tools/allegrexrecomp/crypto/aes.c
+    tools/allegrexrecomp/crypto/sha1.c
+)
+target_include_directories(psprecomp_crypto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/allegrexrecomp)
+
 # --- the runtime library ------------------------------------------------------
 
 add_library(psprecomp STATIC
@@ -43,14 +51,28 @@ add_library(psprecomp STATIC
     src/hle/threadman.c
     src/hle/display.c
     src/hle/ge.c
+    src/hle/gpu.c
+    src/hle/ge_vertex.c
     src/hle/sascore.c
     src/hle/iofilemgr.c
     src/hle/misc.c
+    src/hle/system.c
+    src/hle/modules.c
+    src/hle/atrac.c
+    src/hle/mpeg.c
+    src/hle/utility.c
+    src/hle/chnnlsv.c
+    src/hle/savecrypt.c
+    src/hle/font.c
+    src/hle/offline.c
+    src/hle/adhoc.c
 )
 
 target_include_directories(psprecomp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(psprecomp PUBLIC psprecomp_crypto)
+
 
 # --- the recompiler -----------------------------------------------------------
 

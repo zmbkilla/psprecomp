@@ -36,6 +36,9 @@ psp_fn_t psp_lookup(uint32_t addr);
  * (below) rather than crashing, so bring-up gets a report naming the address
  * instead of an access violation. */
 void psp_dispatch(uint32_t addr);
+/* The calling PSP thread stops for good (waits for vblanks forever), as one
+ * spinning in a one-instruction `j .` does on hardware; the rest keeps running. */
+void psp_park_thread(void);
 
 /* Called when psp_dispatch hits an unregistered address. The default prints
  * the address and aborts; a host can override it to log and continue, which is
@@ -54,6 +57,19 @@ void psp_trace_dump(void);
 void psp_trace_reset(void);
 uint32_t psp_trace_last(void);
 void psp_trace_watch(uint32_t addr, void (*fn)(uint32_t));
+
+/* Function hooks. A function listed in the recompiler's --hooks file calls
+ * psp_hook_find on entry; a registered hook receives the original function
+ * and may run it (before/after its own work, with altered arguments) or not.
+ * For a port's deliberate, documented changes to game behaviour. */
+typedef void (*psp_hook_fn)(void (*original)(void));
+void        psp_hook_set(uint32_t addr, psp_hook_fn fn);
+
+/* Run-time switches for instructions emitted with an alternative
+ * (allegrexrecomp emit --switches): non-zero = the alternative runs. The host
+ * sets them; all start off. */
+extern uint8_t psp_switch[32];
+psp_hook_fn psp_hook_find(uint32_t addr);
 void psp_trace_loop(uint32_t addr);
 void psp_trace_mark(uint32_t addr);
 void psp_trace_sp(uint32_t fn, uint32_t sp_in, uint32_t sp_out);
@@ -63,6 +79,11 @@ uint64_t psp_sp_violations(void);
 uint32_t psp_sp_first_bad(void);
 int32_t  psp_sp_first_delta(void);
 void psp_trace_watch_label(uint32_t addr, void (*fn)(uint32_t));
+/* Called for *every* label executed (trace builds). The differential oracle
+ * uses it to stop recompiled code after exactly N labels. */
+void psp_trace_set_mark_hook(void (*fn)(uint32_t));
+/* Called on every function entry (trace builds). */
+void psp_trace_set_enter_hook(void (*fn)(uint32_t));
 void psp_trace_marks_init(uint32_t lo, uint32_t words);
 int psp_trace_was_marked(uint32_t addr);
 uint32_t psp_trace_loop_addr(void);

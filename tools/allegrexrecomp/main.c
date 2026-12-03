@@ -14,8 +14,6 @@
 #include "decode.h"
 #include "analyze.h"
 #include "emit.h"
-#include "keys.h"
-#include "crypto/kirk.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,15 +31,12 @@ static int usage(void) {
         "  allegrexrecomp dis     <file> [start-addr] [count]\n"
         "  allegrexrecomp cover   <file>\n"
         "  allegrexrecomp funcs   <file> [--list]\n"
-        "  allegrexrecomp emit    <file> <outdir> [prefix]\n"
-        "  allegrexrecomp decrypt <file> [--keys <path>]\n"
-        "  allegrexrecomp kirk1   <file> [out] [--keys <path>]\n"
+        "  allegrexrecomp emit    <file> <outdir> [prefix] [--hooks FILE] [--fixes FILE] [--fps30 FILE]\n"
         "\n"
         "Accepts .iso disc images, PBP containers, ~PSP / ~SCE wrappers,\n"
         "ELF/PRX modules, and raw binaries.\n"
         "\n"
-        "Key material is never bundled. Supply it via --keys, $PSPRECOMP_KEYS,\n"
-        "or ./keys/psp_keys.txt — see docs/DECRYPT.md.\n");
+        "Encrypted modules must be decrypted with another tool first.\n");
     return 2;
 }
 
@@ -148,7 +143,7 @@ static void print_psp_info(const uint8_t *d, size_t len) {
     printf("  tag           0x%08X\n", h.tag);
     for (int i = 0; i < h.nsegments && i < 4; i++)
         printf("  segment %d     addr 0x%08X size %u\n", i, h.seg_address[i], h.seg_size[i]);
-    printf("\n  This module is encrypted. Decryption is phase 2 — see docs/DECRYPT.md.\n");
+    printf("\n  This module is encrypted: decrypt it with another tool first.\n");
 }
 
 static void print_elf_info(const uint8_t *d, size_t len) {
@@ -327,7 +322,7 @@ static int find_code(const psp_blob *b, const uint8_t **code, uint32_t *size, ui
     }
     if (fmt == FMT_PSP || fmt == FMT_SCE) {
         fprintf(stderr,
-            "this module is encrypted (%s) — decryption is phase 2, see docs/DECRYPT.md\n",
+            "this module is encrypted (%s): decrypt it with another tool first\n",
             psp_format_name(fmt));
         return -1;
     }
@@ -465,7 +460,7 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
     if (psp_sniff(b->data, b->size < 16 ? b->size : 16) != FMT_ELF ||
         elf_parse(b->data, b->size, e) != 0 || !e->text_size) {
         fprintf(stderr, "%s is not a decrypted ELF/PRX with code in it\n", path);
-        fprintf(stderr, "(encrypted modules must be decrypted first — see docs/DECRYPT.md)\n");
+        fprintf(stderr, "(encrypted modules must be decrypted with another tool first)\n");
         psp_blob_free(b);
         return -1;
     }
@@ -553,6 +548,21 @@ static int load_and_discover(const char *path, psp_blob *b, elf_info *e,
                 nseeds += nptr;
                 if (out_scanned) *out_scanned = 1;
             }
+        }
+    }
+
+    /* Code pointers built by lui/addiu in .text. Needed by static modules
+     * above all -- crt0 passes the main thread's entry this way -- but a
+     * relocatable module forms the same pairs, so it is not conditional. */
+    {
+        int avail = a_scan_code_pointers(an, NULL, 0);
+        uint32_t *bigger = (uint32_t *)realloc(seeds, (size_t)(nseeds + avail + 1) * sizeof *seeds);
+        if (bigger) {
+            seeds = bigger;
+            int ncode = a_scan_code_pointers(an, seeds + nseeds, avail);
+            if (ncode > avail) ncode = avail;
+            nseeds += ncode;
+            fprintf(stderr, "code-pointer seeds (lui/addiu heuristic): %d\n", ncode);
         }
     }
 
@@ -702,12 +712,96 @@ static int cmd_funcs(const char *path, int list) {
 
 /* ---- the emitter --------------------------------------------------------- */
 
-static int cmd_emit(const char *path, const char *outdir, const char *prefix) {
+/* Lines of "0xADDR [0xWORD] [# comment]" -- hook list (one value) or
+ * instruction fixes (address and replacement word). Returns the count. */
+static int read_addr_file(const char *path, uint32_t *out, int max, int pairs) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "cannot read %s\n", path); return -1; }
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        unsigned long a, w;
+        int k = sscanf(line, "%lx %lx", &a, &w);
+        if (k < (pairs ? 2 : 1)) continue;
+        if (n >= max) break;
+        out[n * (pairs ? 2 : 1)] = (uint32_t)a;
+        if (pairs) out[n * 2 + 1] = (uint32_t)w;
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* Lines of "ID 0xADDR 0xWORD [# comment]": instructions with a run-time
+ * alternative (emit_opts.sw_*). Returns the count, -1 on error. */
+static int read_switch_file(const char *path, uint32_t *addr, uint32_t *word, uint8_t *id, int max) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "cannot read %s\n", path); return -1; }
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        unsigned long i, a, w;
+        if (sscanf(line, "%lu %lx %lx", &i, &a, &w) < 3) continue;
+        if (n >= max || i > 31) { fprintf(stderr, "%s: too many switches, or an id over 31\n", path); fclose(f); return -1; }
+        id[n] = (uint8_t)i; addr[n] = (uint32_t)a; word[n] = (uint32_t)w;
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* --fps30 FILE: one per line, "L 0xADDR" (a load that reads the frame
+ * timing at its 30 fps value) or "C 0xADDR" (a call run with 30 fps timing);
+ * '#' starts a comment. Returns 0, or -1 on error. */
+static int read_fps30_file(const char *path, uint32_t *load, int *nload, uint32_t *call, int *ncall, int max) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "%s: cannot open\n", path); return -1; }
+    char line[256];
+    *nload = *ncall = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *h = strchr(line, '#');
+        if (h) *h = 0;
+        char kind = 0;
+        unsigned long a = 0;
+        if (sscanf(line, " %c %lx", &kind, &a) != 2) continue;
+        if ((kind == 'L' || kind == 'l') && *nload < max) load[(*nload)++] = (uint32_t)a;
+        else if ((kind == 'C' || kind == 'c') && *ncall < max) call[(*ncall)++] = (uint32_t)a;
+        else { fprintf(stderr, "%s: bad line or too many entries: %s\n", path, line); fclose(f); return -1; }
+    }
+    fclose(f);
+    return 0;
+}
+
+static int cmd_emit(const char *path, const char *outdir, const char *prefix,
+                    const char *hooks_path, const char *fixes_path, const char *switches_path, const char *fps30_path) {
     psp_blob b;
     elf_info e;
     a_analysis an;
 
     if (load_and_discover(path, &b, &e, &an, NULL, NULL, NULL, NULL) != 0) return 1;
+
+    /* Instruction fixes: a replacement word per address, applied to the code
+     * before it is translated. For genuine bugs only, each justified in the
+     * fixes file; the control-flow analysis above is not redone, so a fix
+     * must not change control flow. */
+    static uint32_t fixes[2 * 256];
+    int nfix = fixes_path ? read_addr_file(fixes_path, fixes, 256, 1) : 0;
+    if (nfix < 0) return 1;
+    for (int i = 0; i < nfix; i++) {
+        uint32_t a = fixes[2 * i], w = fixes[2 * i + 1];
+        if (!a_in_range(&an, a)) { fprintf(stderr, "fix 0x%08X: outside the code\n", a); return 1; }
+        uint8_t *p = (uint8_t *)an.code + (a - an.base);
+        uint32_t was = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        p[0] = (uint8_t)w; p[1] = (uint8_t)(w >> 8); p[2] = (uint8_t)(w >> 16); p[3] = (uint8_t)(w >> 24);
+        printf("fix:        0x%08X  %08X -> %08X\n", a, was, w);
+    }
+    static uint32_t hooks[256];
+    int nhook = hooks_path ? read_addr_file(hooks_path, hooks, 256, 0) : 0;
+    if (nhook < 0) return 1;
 
     psp_module_info mi;
     const char *module = "(unknown)";
@@ -735,6 +829,34 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix) {
     o.module = module;
     o.imports = imp;
     o.nimports = nimp;
+    o.hooks = hooks;
+    o.nhooks = nhook;
+    static uint32_t sw_addr[256], sw_word[256];
+    static uint8_t sw_id[256];
+    int nsw = switches_path ? read_switch_file(switches_path, sw_addr, sw_word, sw_id, 256) : 0;
+    if (nsw < 0) return 1;
+    for (int i = 0; i < nsw; i++) {
+        if (!a_in_range(&an, sw_addr[i])) { fprintf(stderr, "switch 0x%08X: outside the code\n", sw_addr[i]); return 1; }
+        a_insn orig, alt;
+        a_decode(*(const uint32_t *)((const uint8_t *)an.code + (sw_addr[i] - an.base)), sw_addr[i], &orig);
+        a_decode(sw_word[i], sw_addr[i], &alt);
+        const int orig_cf = orig.is_branch || orig.is_jump || orig.is_call || orig.is_indirect || orig.is_return;
+        const int alt_cf = alt.is_branch || alt.is_jump || alt.is_call || alt.is_indirect || alt.is_return;
+        if (alt_cf || (orig_cf && !(orig.is_branch && sw_word[i] == 0))) {
+            fprintf(stderr, "switch 0x%08X: only a branch -> nop, or a non-branch -> non-branch, can be switched\n", sw_addr[i]);
+            return 1;
+        }
+        printf("switch %2u:  0x%08X  %08X | %08X\n", sw_id[i], sw_addr[i],
+               *(const uint32_t *)((const uint8_t *)an.code + (sw_addr[i] - an.base)), sw_word[i]);
+    }
+    o.sw_addr = sw_addr; o.sw_word = sw_word; o.sw_id = sw_id; o.nsw = nsw;
+    static uint32_t f30_load[1024], f30_call[1024];
+    int nf30l = 0, nf30c = 0;
+    if (fps30_path && read_fps30_file(fps30_path, f30_load, &nf30l, f30_call, &nf30c, 1024) != 0) return 1;
+    o.fps30_load = f30_load; o.nfps30_load = nf30l;
+    o.fps30_call = f30_call; o.nfps30_call = nf30c;
+    if (nf30l || nf30c) printf("fps30:      %d loads, %d calls\n", nf30l, nf30c);
+    if (nhook) printf("hooks:      %d\n", nhook);
 
     printf("module:     %s\n", module);
     printf("functions:  %d\n", an.nfuncs);
@@ -758,206 +880,6 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix) {
     return rc == 0 ? 0 : 1;
 }
 
-/* ---- decryption ---------------------------------------------------------- */
-
-static uint32_t rd32le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-/* Narrow a blob down to the ~PSP module inside it, whatever it is wrapped in.
- * Returns NULL if there is no ~PSP layer to be found. */
-static const uint8_t *find_psp_module(const uint8_t *d, size_t len, size_t *out_len) {
-    switch (psp_sniff(d, len < 16 ? len : 16)) {
-    case FMT_PSP:
-        *out_len = len;
-        return d;
-    case FMT_SCE:
-        /* ~SCE is a 0x40-byte shim over the real payload. */
-        if (len > 0x40 && psp_sniff(d + 0x40, 16) == FMT_PSP) {
-            *out_len = len - 0x40;
-            return d + 0x40;
-        }
-        return NULL;
-    case FMT_PBP: {
-        pbp_info p;
-        if (pbp_parse(d, len, &p) == 0 && p.size[6] &&
-            p.offset[6] + p.size[6] <= len &&
-            psp_sniff(d + p.offset[6], 16) == FMT_PSP) {
-            *out_len = p.size[6];
-            return d + p.offset[6];
-        }
-        return NULL;
-    }
-    default:
-        return NULL;
-    }
-}
-
-/* Does a 0x30-byte block look like KIRK CMD1 metadata?
- *
- * The metadata block is highly constrained — a mode of exactly 1, a signature
- * flag of 0 or 1, a retail/devkit word that is 0 or all-ones, and 0x18 bytes
- * of mandatory zeros. That is roughly 100 bits of structure, so a false
- * positive in a few hundred bytes of header is very unlikely.
- *
- * This exists because the transform from a ~PSP header to a CMD1 header is the
- * one part of the chain we do not yet have a trustworthy description of. Rather
- * than guess an offset and silently decrypt garbage, we look for the block and
- * report where it actually is — measuring the layout instead of assuming it.
- */
-static int looks_like_cmd1_meta(const uint8_t *m, size_t avail, uint32_t file_size) {
-    if (avail < KIRK1_META_SIZE) return 0;
-
-    if (rd32le(m + 0x00) != 1)   return 0;          /* mode */
-    if (rd32le(m + 0x04) > 1)    return 0;          /* 0 = CMAC, 1 = ECDSA */
-    if (rd32le(m + 0x08) != 0)   return 0;          /* reserved */
-
-    uint32_t devkit = rd32le(m + 0x0C);
-    if (devkit != 0 && devkit != 0xFFFFFFFFu) return 0;
-
-    uint32_t data_size = rd32le(m + 0x10);
-    uint32_t pad       = rd32le(m + 0x14);
-    if (data_size == 0 || data_size > file_size) return 0;
-    if (pad > 0x10000u) return 0;
-
-    for (int i = 0x18; i < 0x30; i++) if (m[i]) return 0;
-    return 1;
-}
-
-static int cmd_decrypt(const char *path, const char *keypath) {
-    psp_blob b;
-    if (psp_blob_read(path, &b) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
-
-    size_t mod_len = 0;
-    const uint8_t *mod = find_psp_module(b.data, b.size, &mod_len);
-    if (!mod) {
-        fprintf(stderr, "no ~PSP module found in %s (format: %s)\n",
-                path, psp_format_name(psp_sniff(b.data, 16)));
-        psp_blob_free(&b);
-        return 1;
-    }
-
-    psp_header h;
-    if (psp_header_parse(mod, mod_len, &h) != 0) {
-        fprintf(stderr, "malformed ~PSP header\n");
-        psp_blob_free(&b);
-        return 1;
-    }
-
-    printf("module:   %s\n", h.modname);
-    printf("tag:      0x%08X   decrypt mode %u\n", h.tag, h.decrypt_mode);
-    printf("sizes:    %u encrypted -> %u decrypted\n", h.psp_size, h.elf_size);
-
-    /* Probe the header for an embedded CMD1 metadata block. */
-    printf("\nprobing for a KIRK CMD1 metadata block...\n");
-    int found = 0;
-    const size_t scan_limit = mod_len < 0x400 ? mod_len : 0x400;
-    for (size_t off = 0; off + KIRK1_META_SIZE <= scan_limit; off += 4) {
-        if (!looks_like_cmd1_meta(mod + off, mod_len - off, (uint32_t)mod_len)) continue;
-
-        /* The metadata sits at +0x60 within a CMD1 header, so the header
-         * itself begins 0x60 earlier. */
-        printf("  found at module offset 0x%zX", off);
-        if (off >= KIRK1_META_OFFSET) {
-            size_t hdr = off - KIRK1_META_OFFSET;
-            printf("  => CMD1 header at 0x%zX\n", hdr);
-            kirk1_info info;
-            if (kirk_cmd1_peek(mod + hdr, mod_len - hdr, &info) == KIRK_OK) {
-                printf("    data size    %u\n", info.data_size);
-                printf("    padding      0x%X\n", info.data_offset);
-                printf("    signature    %s\n", info.use_ecdsa ? "ECDSA" : "AES-CMAC");
-                printf("    target       %s\n", info.is_devkit ? "devkit" : "retail");
-                if (info.data_size == h.elf_size)
-                    printf("    *** data size matches the header's declared ELF size ***\n");
-            }
-        } else {
-            printf("  (too close to the start to hold a full CMD1 header)\n");
-        }
-        found++;
-    }
-    if (!found) printf("  none found in the first 0x%zX bytes\n", scan_limit);
-
-    /* Only attempt an actual decrypt if we have a key to attempt it with. */
-    key_store ks;
-    keys_load(&ks, keypath);
-
-    char err[256];
-    const uint8_t *kirk1 = keys_require(&ks, "kirk1", 16, err, sizeof err);
-    if (!kirk1) {
-        printf("\nno decryption attempted: %s\n", err);
-        printf("See docs/DECRYPT.md for the key file format.\n");
-        psp_blob_free(&b);
-        return found ? 0 : 1;
-    }
-
-    printf("\nkeys loaded from %s\n", ks.path);
-    printf("(the ~PSP tag -> CMD1 transform is not implemented yet; see\n"
-           " docs/DECRYPT.md phase 2b. `kirk1` decrypts a raw CMD1 blob today.)\n");
-
-    psp_blob_free(&b);
-    return 0;
-}
-
-/* Decrypt a raw KIRK CMD1 blob. Complete and tested — the layer above it is
- * what is still missing. */
-static int cmd_kirk1(const char *path, const char *outpath, const char *keypath) {
-    psp_blob b;
-    if (psp_blob_read(path, &b) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
-
-    key_store ks;
-    keys_load(&ks, keypath);
-
-    char err[256];
-    const uint8_t *kirk1 = keys_require(&ks, "kirk1", 16, err, sizeof err);
-    if (!kirk1) {
-        fprintf(stderr, "%s\n", err);
-        fprintf(stderr, "See docs/DECRYPT.md for the key file format.\n");
-        psp_blob_free(&b);
-        return 1;
-    }
-
-    kirk1_info info;
-    uint8_t *out = NULL;
-    uint32_t out_len = 0;
-    kirk_result r = kirk_cmd1_decrypt(kirk1, b.data, b.size, &info, &out, &out_len);
-
-    /* Structural failures happen before any CMAC is computed, so reporting
-     * "CMAC: FAILED" for them would point at the key when the real problem is
-     * that this is not a CMD1 blob at all. */
-    if (r == KIRK_ERR_TOO_SMALL || r == KIRK_ERR_BAD_MODE ||
-        r == KIRK_ERR_ECDSA     || r == KIRK_ERR_SIZE_OVERFLOW) {
-        fprintf(stderr, "not a usable KIRK CMD1 blob: %s\n", kirk_strerror(r));
-        psp_blob_free(&b);
-        return 1;
-    }
-
-    printf("mode:         %u\n", info.mode);
-    printf("signature:    %s\n", info.use_ecdsa ? "ECDSA" : "AES-CMAC");
-    printf("data size:    %u\n", info.data_size);
-    printf("padding:      0x%X\n", info.data_offset);
-    printf("header CMAC:  %s\n", info.header_cmac_ok ? "OK" : "FAILED");
-    printf("body CMAC:    %s\n", info.data_cmac_ok ? "OK" : "FAILED");
-
-    if (r != KIRK_OK) {
-        fprintf(stderr, "\ndecryption failed: %s\n", kirk_strerror(r));
-        psp_blob_free(&b);
-        return 1;
-    }
-
-    if (outpath) {
-        FILE *f = fopen(outpath, "wb");
-        if (!f) { fprintf(stderr, "cannot write %s\n", outpath); psp_blob_free(&b); return 1; }
-        fwrite(out, 1, out_len, f);
-        fclose(f);
-        printf("\nwrote %u bytes to %s (%s)\n", out_len, outpath,
-               psp_format_name(psp_sniff(out, out_len < 16 ? out_len : 16)));
-    }
-
-    psp_blob_free(&b);
-    return 0;
-}
-
 /* ---- main ---------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
@@ -971,7 +893,15 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "funcs"))   return cmd_funcs(argv[2], argc > 3 && !strcmp(argv[3], "--list"));
     if (!strcmp(cmd, "emit")) {
         if (argc < 4) return usage();
-        return cmd_emit(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+        const char *prefix = NULL, *hooks = NULL, *fixes = NULL, *switches = NULL, *fps30 = NULL;
+        for (int i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--hooks") && i + 1 < argc) hooks = argv[++i];
+            else if (!strcmp(argv[i], "--switches") && i + 1 < argc) switches = argv[++i];
+            else if (!strcmp(argv[i], "--fixes") && i + 1 < argc) fixes = argv[++i];
+            else if (!strcmp(argv[i], "--fps30") && i + 1 < argc) fps30 = argv[++i];
+            else if (!prefix) prefix = argv[i];
+        }
+        return cmd_emit(argv[2], argv[3], prefix, hooks, fixes, switches, fps30);
     }
     if (!strcmp(cmd, "extract")) {
         if (argc < 5) return usage();
@@ -981,17 +911,6 @@ int main(int argc, char **argv) {
         uint32_t start = (argc > 3) ? (uint32_t)strtoul(argv[3], NULL, 0) : 0;
         uint32_t count = (argc > 4) ? (uint32_t)strtoul(argv[4], NULL, 0) : 64;
         return cmd_dis(argv[2], start, count);
-    }
-
-    /* --keys may follow any of the crypto subcommands. */
-    const char *keypath = NULL;
-    for (int i = 3; i + 1 < argc; i++)
-        if (!strcmp(argv[i], "--keys")) keypath = argv[i + 1];
-
-    if (!strcmp(cmd, "decrypt")) return cmd_decrypt(argv[2], keypath);
-    if (!strcmp(cmd, "kirk1")) {
-        const char *out = (argc > 3 && strcmp(argv[3], "--keys")) ? argv[3] : NULL;
-        return cmd_kirk1(argv[2], out, keypath);
     }
 
     return usage();

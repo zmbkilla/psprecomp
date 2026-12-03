@@ -23,6 +23,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +34,15 @@ typedef void (*psp_hle_fn)(void);
 /* Register one firmware function. `name` is kept for diagnostics and is what
  * the NID is verified against. */
 void psp_hle_register(uint32_t nid, const char *lib, const char *name, psp_hle_fn fn);
+/* Log every firmware call (name, arguments, answer) to stderr for ms. */
+void psp_hle_trace_for(uint32_t ms);
+/* The same for the libraries whose names start with lib_prefix only, a
+ * repeat of the same call with the same first argument and answer shown once. */
+void psp_hle_trace_lib_for(const char *lib_prefix, uint32_t ms);
 void psp_hle_register_unnamed(uint32_t nid, const char *lib, psp_hle_fn fn);
+/* Swap a registered NID's handler, returning the old one (NULL: not registered,
+ * nothing changed). For hosts that chain their own handler in front. */
+psp_hle_fn psp_hle_replace(uint32_t nid, psp_hle_fn fn);
 int psp_hle_is_named(int index);
 
 /* Call a firmware function by NID. An unregistered NID reports itself by name
@@ -59,6 +68,11 @@ const psp_hle_entry *psp_hle_entries(int *count);
  * wild pointer shows up far from its cause. */
 void psp_hle_dump_recent(FILE *out);
 
+/* Every unimplemented NID the game called, with call counts. */
+void psp_hle_dump_unimplemented(FILE *out);
+/* The most frequently called firmware functions, with counts. */
+void psp_hle_dump_calls(FILE *out, int top);
+
 /* Register everything the toolkit implements. Call once at startup. */
 void psp_hle_init(void);
 
@@ -82,14 +96,27 @@ void psp_hle_init(void);
  * the allocator rejected a 15.9 MB request with ILLEGAL_ATTR -- and every
  * failure this bring-up chased descended from it.
  *
- * Beyond eight, arguments do go on the stack. */
+ * Beyond eight, arguments do go on the stack, the ninth at `sp+0` (PSP2i's
+ * sceNetAdhocMatchingCreate call stores its callback with `sw $v0, 0($sp)`
+ * in the delay slot). */
 static inline uint32_t psp_arg(int n) {
     if (n < 4) return psp_cpu.r[PSP_REG_A0 + n];
     if (n < 8) return psp_cpu.r[PSP_REG_T0 + (n - 4)];
-    return psp_read32(psp_cpu.r[PSP_REG_SP] + (uint32_t)n * 4);
+    return psp_read32(psp_cpu.r[PSP_REG_SP] + (uint32_t)(n - 8) * 4);
 }
 
 static inline void psp_ret(uint32_t v) { psp_cpu.r[PSP_REG_V0] = v; }
+
+/* Wall-clock time in microseconds (timespec_get is not on older Android). */
+static inline uint64_t psp_wall_us(void) {
+    struct timespec ts;
+#ifdef _WIN32
+    timespec_get(&ts, TIME_UTC);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 
 /* Read a NUL-terminated string out of guest memory into a host buffer.
  * Always terminates; returns `dst`. */
@@ -121,6 +148,7 @@ void psp_display_reset(void);
 int      psp_display_capture(const char *path);
 uint64_t psp_display_vblanks(void);
 uint32_t psp_display_framebuffer(void);
+void     psp_display_get(uint32_t *addr, uint32_t *stride, uint32_t *fmt);
 
 void psp_ge_init(void);
 void psp_ge_register(void);
@@ -129,29 +157,236 @@ void psp_ge_dump_stats(FILE *out);
 uint64_t psp_ge_command_count(void);
 uint64_t psp_ge_vertex_count(void);
 uint64_t psp_ge_pixels(void);
+/* The GE thread (ge.c): display lists run on a host thread of their own, as
+ * on the hardware, beside the game. init runs first on that thread. */
+int  psp_ge_thread_start(void (*init)(void));
+int  psp_ge_threaded(void);
+int  psp_ge_on_thread(void);          /* the caller is the GE thread */
+void psp_ge_wait_idle(void);          /* until it has done everything handed to it */
+/* fn(arg) on the GE thread after what is queued (wait: until it ran); here
+ * and now without the thread. */
+void psp_ge_call(void (*fn)(void *), void *arg, int wait);
+void psp_ge_poll(void);               /* the finish / signal callbacks it reached, run here */
+void psp_ge_thread_report(FILE *out);
+/* Totals: the game's waits for the GE thread (count, us); its host work (us). */
+void psp_ge_thread_stats(uint64_t *waits, uint64_t *wait_us, uint64_t *job_us);
 
 void psp_sas_init(void);
 void psp_sas_register(void);
 void psp_sas_reset(void);
 uint64_t psp_sas_frames(void);
 uint64_t psp_sas_nonzero(void);
+/* Host volume for the sound-effect mix (sceSasCore output), 0..1 (default 1). */
+void psp_sas_set_gain(float gain);
+/* Host ducking of the sound-effect mix, per kind of sound: the gain each
+ * kind moves to (0..1, 1 = none), smoothly (down in about 0.15 s, up in about
+ * 0.5 s). Kinds: PSP_SAS_EFFECT, PSP_SAS_VOICE (spoken lines). Which kind a
+ * SAS voice plays is decided when the game sets its sample: by the host's
+ * classifier (sample address and size -> kind), or PSP_SAS_EFFECT without one. */
+enum { PSP_SAS_EFFECT, PSP_SAS_VOICE, PSP_SAS_KINDS };
+void psp_sas_set_duck(int kind, float gain);
+void psp_sas_set_classifier(int (*kind_of)(uint32_t vag_addr, uint32_t vag_size));
 
 void psp_io_init(void);
 void psp_io_register(void);
 void psp_io_reset(void);
 void psp_io_set_root(const char *root);
+/* The host path a guest path (disc0:, ms0:, flash0:, ...) maps to. */
+void psp_io_host_path(const char *guest, char *out, size_t cap);
+/* Serve the UMD (disc0:, umd0:) from an ISO9660 image instead of the root's
+ * disc/ folder; the runtime keeps the FILE (read-only). 0, or -1 if `f` is
+ * not an ISO. NULL returns to the extracted files. */
+int  psp_io_set_disc_image(FILE *f);
+int  psp_io_open_disc_image(const char *path);
+int  psp_io_has_disc_image(void);
+/* A whole file from the disc image, malloc'd (e.g. "PSP_GAME/SYSDIR/EBOOT.BIN"), or NULL. */
+uint8_t *psp_io_disc_file(const char *rel, uint32_t *len);
 uint64_t psp_io_bytes_read(void);
 
 void psp_misc_init(void);
 void psp_misc_register(void);
 void psp_misc_reset(void);
 int  psp_exit_requested(void);
+void psp_request_exit(void);       /* host side: window closed, time limit */
+/* sceKernelLoadExec: the game asks to be replaced by another program (path,
+ * argument bytes at argp). The hook may act and never return; when it returns
+ * (or none is set) the game ends as if it had called sceKernelExitGame. */
+void psp_set_loadexec_hook(void (*fn)(const char *path, uint32_t argsize, uint32_t argp));
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay);
+uint32_t psp_ctrl_buttons(void);   /* what psp_ctrl_set last gave the game */
+int psp_utility_savedata_busy(void); /* a sceUtilitySavedata request is running */
+
+/* Audio out: called for every buffer a game outputs through sceAudio, as
+ * interleaved stereo s16 at 44.1 kHz with the channel volume applied. The
+ * host plays it (or records it); without a sink the output is discarded and
+ * only the timing is emulated. */
+typedef void (*psp_audio_sink_fn)(int channel, const int16_t *stereo, uint32_t frames);
+void psp_audio_set_sink(psp_audio_sink_fn fn);
+
+/* ATRAC3 / ATRAC3plus decoding is supplied by the host (the runtime has no
+ * codec of its own; see src/hle/atrac.c). Without one, sceAtracDecodeData
+ * produces silence of the right length. */
+typedef struct {
+    const char *name;
+    /* A decoder for one stream: ATRAC3plus (at3plus = 1) or ATRAC3, the
+     * source channel count, nBlockAlign (bytes per frame) and sample rate.
+     * NULL if the format is unsupported. */
+    void *(*open)(int at3plus, int channels, int block_align, int sample_rate);
+    /* Decode one frame of `size` bytes into interleaved stereo s16 (mono is
+     * duplicated). Returns samples written (at most max_samples), or -1 if
+     * the codec failed for good. */
+    int   (*decode)(void *dec, const uint8_t *frame, int size, int16_t *stereo, int max_samples);
+    /* Forget the previous frame (before a seek). */
+    void  (*reset)(void *dec);
+    void  (*close)(void *dec);
+} psp_atrac_codec;
+void psp_atrac_set_codec(const psp_atrac_codec *codec);
+const psp_atrac_codec *psp_atrac_get_codec(void);   /* also used for movie audio */
+/* ATRAC events (IDs opened and released, resets, errors, streams running
+ * dry) as lines for the host's log; NULL = stderr. */
+void psp_atrac_set_log(void (*fn)(const char *line));
 uint64_t psp_audio_blocks(void);
+
+/* H.264 decoding for sceMpeg movies is supplied by the host as well (see
+ * src/hle/mpeg.c). Without one, movies play their sound and timing over
+ * black frames. */
+typedef struct {
+    int width, height;                 /* the picture, cropped */
+    const uint8_t *y, *u, *v;          /* 4:2:0 planes */
+    int ystride, uvstride;
+    int64_t pts;                       /* the pts given with the unit it came from */
+} psp_video_frame;
+typedef struct {
+    const char *name;
+    void *(*open)(void);
+    /* Decode one access unit (Annex B) presented at `pts`. au == NULL drains
+     * a picture held back for reordering. 1 = a picture is in *out (valid
+     * until the next call), 0 = none yet, -1 = the codec failed for good. */
+    int   (*decode)(void *dec, const uint8_t *au, int size, int64_t pts, psp_video_frame *out);
+    void  (*close)(void *dec);
+} psp_video_codec;
+void psp_mpeg_set_video_codec(const psp_video_codec *codec);
+
+void psp_font_init(void);
+void psp_font_register(void);
+void psp_font_reset(void);
+
+void psp_utility_init(void);
+void psp_utility_register(void);
+void psp_utility_reset(void);
+/* The network, PSN, NP matching and ad hoc, answered as unavailable (offline.c). */
+void psp_offline_register(void);
+/* Ad hoc play over the host's link (adhoc.c; psprecomp/adhoc.h). */
+void psp_adhoc_register(void);
+void psp_adhoc_reset(void);
+/* Memory-stick (ms0:) file opens, reported to the host (may be NULL). */
+void psp_io_set_ms_log(void (*fn)(const char *line));
+/* Put the memory stick (ms0:) in its own folder instead of <root>/ms. */
+void psp_io_set_ms_root(const char *dir);
+
+/* PSP savedata encryption, supplied by the host (the toolkit carries none).
+ * With it, saves are read and written as on hardware -- encrypted with the
+ * game's key, hashes in PARAM.SFO -- so they are interchangeable with a
+ * PSP's; without it, data files are stored as given. Modes: 1 (no key),
+ * 3, 5 (with the game's 16-byte key). All return 0 on success, 1 when the
+ * provider does not write that mode (the save is then stored plain), else
+ * an error; *out is malloc'd. */
+typedef struct {
+    int (*decrypt)(int mode, const uint8_t *file, uint32_t file_len, const uint8_t *key,
+                   const uint8_t *expected_hash, uint8_t **out, uint32_t *out_len);
+    int (*encrypt)(int mode, const uint8_t *plain, uint32_t len, const uint8_t *key,
+                   uint8_t **out, uint32_t *out_len, uint8_t hash[16]);
+    /* SAVEDATA_PARAMS (128 bytes at params_off) of a zero-padded PARAM.SFO */
+    int (*sfo_hash)(uint8_t *sfo, uint32_t sfo_size, uint32_t params_off, int mode);
+} psp_savedata_crypto;
+void psp_savedata_set_crypto(const psp_savedata_crypto *c);
+/* The toolkit's provider (src/hle/savecrypt.c): the firmware's steps on the
+ * sceChnnlsv cipher (psprecomp/chnnlsv.h), which needs the user's keys first
+ * (psp_chnnlsv_load_key_file). Reads modes 1, 3 and 5; writes 1 and 3. */
+const psp_savedata_crypto *psp_savedata_chnnlsv(void);
+
+void psp_atrac_init(void);
+void psp_atrac_register(void);
+void psp_atrac_reset(void);
+
+void psp_mpeg_init(void);
+void psp_mpeg_register(void);
+void psp_mpeg_reset(void);
+
+void psp_modules_init(void);
+void psp_modules_register(void);
+void psp_modules_reset(void);
+
+void psp_system_init(void);
+void psp_system_register(void);
+void psp_system_reset(void);
 
 void psp_threadman_init(void);
 void psp_threadman_register(void);
 void psp_threadman_reset(void);
+
+/* ---- the scheduler (opt-in; see src/hle/threadman.c) ---------------------
+ *
+ * Without psp_sched_run, threads run to completion inside StartThread and
+ * blocking waits report a timeout. psp_sched_run gives every PSP thread its
+ * own host fiber and schedules them the way the PSP kernel does. */
+int      psp_sched_run(uint32_t entry, uint32_t arglen, uint32_t argp,
+                       uint32_t prio, uint32_t stack_size, uint32_t gp);
+int      psp_sched_active(void);
+/* The UID of the PSP thread running now; 0 outside any (the scheduler's own
+ * context, or the run-to-completion model). Each thread has its own host
+ * stack, so this also names the host stack the caller is on. */
+uint32_t psp_sched_current_thread(void);
+uint64_t psp_sched_now_us(void);
+uint64_t psp_sched_idle_us(void);    /* host time with nothing runnable */
+uint64_t psp_display_flips(void);    /* sceDisplaySetFrameBuf calls */
+/* Called on every sceDisplayWaitVblank* (kind 0) and sceDisplayGetVcount
+ * (kind 1) with the caller's return address: who counts vblanks. NULL = off. */
+void psp_display_set_vblank_use_hook(void (*fn)(int kind, uint32_t ra));
+/* While on, every sceDisplayWaitVblank* naps 1 ms instead of waiting for the
+ * vblank (the caller turns it off again): lower-priority threads still run,
+ * and the frame goes on without waiting out the display (fast loading). */
+void psp_display_skip_next_wait(int on);
+/* How many flips came 1, 2, 3 and 4+ vblanks after the previous one. */
+void psp_display_flip_spacing(uint64_t out[4]);
+/* Flips by host busy time since the previous one: <8, <16.7, <25, <33.3, <50, 50+ ms. */
+void psp_display_frame_busy(uint64_t out[6]);
+uint64_t psp_ge_host_us(void);       /* host time executing display lists */
+uint64_t psp_gpu_host_us(void);      /* ...of which rasterizing primitives */
+uint64_t psp_sched_vblank_count(void);
+/* The emulated display's refresh: 1 = the PSP's 59.94 Hz (default), 2 = twice
+ * that, so a game that paces its frames by vblanks can run at 120 fps. Every
+ * vblank wait, the vblank interrupt and the vcount follow it. */
+void psp_sched_set_vblank_rate(int mult);
+/* Variable refresh: hold (1) the vblanks while a frame runs; release (0) --
+ * an overdue one then comes gap_us later. See threadman.c. */
+void psp_sched_hold_vblank(int hold, uint32_t gap_us);
+int  psp_sched_vblank_rate(void);
+/* Called once per vblank on the scheduler's clock: present, pump input. */
+void     psp_sched_set_vblank_hook(void (*fn)(void));
+/* Called once between two vblanks, half a vblank after each (NULL: never):
+ * for the host only -- no PSP thread wakes, no interrupt runs, the game sees
+ * nothing (a frame shown between the game's frames). */
+void     psp_sched_set_half_vblank_hook(void (*fn)(void));
+/* Block the calling PSP thread. Return immediately outside the scheduler. */
+uint32_t psp_sched_wait_vblank(int allow_callbacks);
+uint32_t psp_sched_sleep_until(uint64_t when_us);
+/* Queue a notification for a callback; delivered on its owning thread. */
+int      psp_sched_notify_callback(uint32_t cbid, uint32_t arg);
+/* The preemption point every firmware call ends with. */
+void     psp_sched_after_hle(void);
+void     psp_sched_dump(FILE *out);
+/* Call guest code as an interrupt handler would run (GE callbacks). */
+uint32_t psp_call_guest(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2);
+uint32_t psp_sched_call_interrupt(uint32_t func, uint32_t a0, uint32_t a1);
+/* The same with five arguments ($a0-$a3, $t0). */
+uint32_t psp_sched_call_interrupt5(uint32_t func, const uint32_t a[5]);
+/* fn runs at every vblank (interrupts enabled), where it may call into the
+ * game with psp_sched_call_interrupt*. One module (ad hoc). */
+void     psp_sched_set_hle_vblank(void (*fn)(void));
+
+/* Interrupt mask state (sceKernelCpuSuspendIntr/ResumeIntr). */
+int  psp_intr_enabled(void);
 
 /* Bytes of user memory still available — the cheapest end-to-end check that
  * the allocator is behaving. */
@@ -161,6 +396,7 @@ uint32_t psp_sysmem_free(void);
  * Returns 0 on failure. These bypass the UID table because nothing in the
  * guest ever refers to them. */
 uint32_t psp_sysmem_alloc(uint32_t size, int from_high);
+void     psp_sysmem_set_heap(uint32_t lo, uint32_t hi);
 void     psp_sysmem_release(uint32_t addr);
 
 #ifdef __cplusplus

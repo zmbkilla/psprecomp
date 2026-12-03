@@ -1,50 +1,45 @@
 # psprecomp key file — EXAMPLE / TEMPLATE
 #
 # Copy to keys/psp_keys.txt and fill in the values. That path is gitignored.
+# Only the save cipher (src/hle/chnnlsv.c, src/hle/savecrypt.c) reads it;
+# without it saves are written unencrypted.
 #
-# NO KEY MATERIAL IS DISTRIBUTED WITH THIS TOOLKIT. Every value below is a
-# placeholder. The PSP's decryption constants have been public since the
-# console's active life -- they are published facts, in the same sense that the
-# Lynx boot ROM's RSA modulus is a published public key -- but they are not
-# this project's to redistribute, so you supply them yourself. This is the same
-# arrangement lynxrecomp has with the Lynx boot ROM.
+# NO KEY MATERIAL IS DISTRIBUTED WITH THIS TOOLKIT, and this file names no
+# source for it: you supply the values yourself.
 #
-# Format: one `name = hex` per line. Whitespace, ':' and ',' inside a hex value
-# are ignored, so long keys can be grouped for readability. '#' starts a
-# comment. Unknown names are loaded and simply never asked for, so extra
-# entries are harmless.
+# Format: one `name = hex` per line, 32 hex digits each. Whitespace, ':' and
+# ',' inside a value are ignored. '#' starts a comment. Unknown names are
+# skipped.
 
 # ---------------------------------------------------------------------------
-# KIRK command 1 header key (16 bytes)
+# Save-data keys
 #
-# The AES-128 key that unwraps a CMD1 header's first 0x20 bytes, yielding the
-# body key and the CMAC key. This is the only key needed by `allegrexrecomp
-# kirk1`, and it is the one whose correctness is self-evident: if it is right,
-# the header CMAC verifies; if it is wrong, it does not. There is no ambiguity
-# and no judgement call.
+# The firmware's six sceChnnlsv keys, and the KIRK AES key for each scramble
+# code the save cipher uses. All of a mode's keys are needed for that mode;
+# without them saves in that mode are written unencrypted. They are commented
+# out so a copied template is not taken as real keys. The game's own 16-byte
+# save key is not needed here: the game passes it.
+#
+# Reading mode-5 saves (flags 0x41, e.g. PSP2i's) needs sd1..sd6 and kirk16,
+# kirk18, kirk100. Modes 1 and 3 (read and write) need kirk3, kirk4, kirk83
+# (mode 1) and kirk12, kirk14, kirk87 (mode 3).
 # ---------------------------------------------------------------------------
 
-kirk1 = 00000000000000000000000000000000
-
-# ---------------------------------------------------------------------------
-# Per-tag PRX keys
-#
-# A ~PSP module carries a 32-bit tag at header offset 0xD0 selecting a key set.
-# Name each entry `prx.<TAG>` with the tag in uppercase hex.
-#
-# Note 0xD0, not 0x130. Offset 0x130 falls inside the encrypted key material
-# and yields a different plausible-looking value for every module -- see the
-# correction in docs/DECRYPT.md.
-#
-# The tags observed on WTF: Work Time Fun (ULUS10172), as concrete examples:
-#
-#   prx.C0CB167C   EBOOT.BIN, module "hell2k"   decrypt mode 9
-#   prx.09000000   all five game-sharing microgames, decrypt mode 10
-#
-# These are commented out because the tag -> CMD1 transform that consumes them
-# is not implemented yet (see docs/DECRYPT.md, phase 2b). Uncomment and fill
-# them when it is.
-# ---------------------------------------------------------------------------
-
-# prx.C0CB167C = ...
-# prx.09000000 = ...
+# sd1 = ...
+# sd2 = ...
+# sd3 = ...
+# sd4 = ...
+# sd5 = ...
+# sd6 = ...
+# kirk3 = ...
+# kirk4 = ...
+# kirk5 = ...
+# kirk12 = ...
+# kirk13 = ...
+# kirk14 = ...
+# kirk16 = ...
+# kirk17 = ...
+# kirk18 = ...
+# kirk83 = ...
+# kirk87 = ...
+# kirk100 = ...

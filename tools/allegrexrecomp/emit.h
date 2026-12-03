@@ -31,11 +31,42 @@ typedef struct {
      * comment. Without it the thunks can only trap. */
     const psp_import_entry *imports;
     int                     nimports;
+
+    /* Functions whose public entry goes through a run-time hook
+     * (psp_hook_set, dispatch.h): the hook receives the original as a
+     * callback and may wrap or replace it. Sorted or not; small. */
+    const uint32_t *hooks;
+    int             nhooks;
+
+    /* Instructions with a run-time alternative (allegrexrecomp emit
+     * --switches): switch[i] selects between the original word at addr[i]
+     * and word[i] through psp_switch[id[i]] (dispatch.h). The alternative of
+     * a branch may only be 0 (nop: the branch is never taken while the switch
+     * is on); other alternatives must not transfer control. */
+    const uint32_t *sw_addr, *sw_word;
+    const uint8_t  *sw_id;
+    int             nsw;
+    /* Frame-timing reads to run at 30 fps (allegrexrecomp emit --fps30):
+     * loads at fps30_load[] read through psp_fps30_read32 / psp_fps30_read_f32
+     * and calls at fps30_call[] are bracketed by psp_fps30_begin / _end, so
+     * the host can give that one read or call the timing a 30 fps game sees. */
+    const uint32_t *fps30_load, *fps30_call;
+    int             nfps30_load, nfps30_call;
 } emit_opts;
 
 /* Emit <outdir>/<prefix>_funcs.c, <prefix>_funcs.h and <prefix>_imports.c.
  * Returns 0 on success. */
 int a_emit(const a_analysis *an, const emit_opts *o);
+
+/* VFPU prefixes resolved at recompile time (a vpfxs/vpfxt/vpfxd right before
+ * an operation): which register or constant each source lane reads, and how
+ * each destination lane is written -- exactly src/vfpu.c read_src/write_dst.
+ * prefix < 0 = none. Exposed for tests (test_emit checks them against the
+ * runtime). */
+typedef struct { int reg; int cst; int abs, neg; } a_vpfx_src;   /* cst: -1, or 0..7 (PFX_CONST index) */
+typedef struct { int reg; int masked; int sat; } a_vpfx_dst;     /* sat: 0 none, 1 [0,1], 3 [-1,1] */
+int a_vpfx_plan_src(unsigned vreg, int size, long prefix, a_vpfx_src out[4]);
+int a_vpfx_plan_dst(unsigned vreg, int size, long prefix, a_vpfx_dst out[4]);
 
 #ifdef __cplusplus
 }

@@ -18,19 +18,60 @@ static int g_whits;
 void psp_mem_watch_write(uint32_t addr) { g_wwatch = addr; g_whits = 0; }
 int psp_mem_watch_hits(void) { return g_whits; }
 
-static void note_write(uint32_t addr, uint32_t width) {
+static void (*g_watch_hook)(uint32_t addr, uint32_t value);
+void psp_mem_set_watch_hook(void (*fn)(uint32_t addr, uint32_t value)) { g_watch_hook = fn; }
+
+/* Write trace: every guest write while switched on (a host brackets one
+ * packet handler with it to see everything that handler stores). */
+static void (*g_wtrace)(uint32_t addr, uint32_t width, uint32_t value);
+void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value)) { g_wtrace = fn; }
+
+static void note_write(uint32_t addr, uint32_t width, uint32_t value) {
+    if (g_wtrace) g_wtrace(addr, width, value);
     if (!g_wwatch || addr + width <= g_wwatch || addr > g_wwatch) return;
-    if (g_whits++ < 8)
-        fprintf(stderr, "write%u to 0x%08X (watch 0x%08X) from fn 0x%08X\n",
-                width * 8, addr, g_wwatch, psp_trace_last());
+    if (g_whits++ < 32) {
+        fprintf(stderr, "write%u 0x%08X to 0x%08X (watch 0x%08X) from fn 0x%08X\n",
+                width * 8, value, addr, g_wwatch, psp_trace_last());
+        if (g_watch_hook) g_watch_hook(addr, value);
+    }
+}
+
+/* Watch reads of up to four addresses, the same idea for "which code reads
+ * this value" (e.g. which HUD code draws a number). Off unless armed: one
+ * predictable branch per read. */
+#define MAX_RWATCH 4
+static uint32_t g_rwatch[MAX_RWATCH];
+static int g_rwatch_n;
+static void (*g_rwatch_hook)(uint32_t watched, uint32_t addr);
+void psp_mem_watch_read(uint32_t addr) {
+    if (!addr) { g_rwatch_n = 0; return; }
+    for (int i = 0; i < g_rwatch_n; i++) if (g_rwatch[i] == addr) return;
+    if (g_rwatch_n < MAX_RWATCH) g_rwatch[g_rwatch_n++] = addr;
+}
+void psp_mem_set_read_watch_hook(void (*fn)(uint32_t watched, uint32_t addr)) { g_rwatch_hook = fn; }
+
+static void note_read(uint32_t addr, uint32_t width) {
+    for (int i = 0; i < g_rwatch_n; i++)
+        if (addr < g_rwatch[i] + 4 && addr + width > g_rwatch[i]) {
+            if (g_rwatch_hook) g_rwatch_hook(g_rwatch[i], addr);
+            return;
+        }
 }
 
 /* Bad accesses were only ever counted, which says an initialiser went wrong
  * without saying which one. The addresses are what identify it, and there are
  * few enough of them (28 in the current run) to simply print. */
+static void (*g_first_bad_hook)(uint32_t addr);
+void psp_mem_set_first_bad_hook(void (*fn)(uint32_t addr)) { g_first_bad_hook = fn; }
+
+static void (*g_bad_hook)(uint32_t addr, int write, int width);
+void psp_mem_set_bad_hook(void (*fn)(uint32_t addr, int write, int width)) { g_bad_hook = fn; }
+
 static void bad_access(uint32_t addr, int write, int width) {
+    if (g_bad_hook) g_bad_hook(addr, write, width);
     /* The first one matters most: everything after it may be cascade from a
      * register that was already wrong. Dump the whole file once. */
+    if (psp_mem_bad_access == 0 && g_first_bad_hook) g_first_bad_hook(addr);
     if (psp_mem_bad_access == 0) {
         static const char *N[32] = {
             "zero","at","v0","v1","a0","a1","a2","a3","t0","t1","t2","t3",
@@ -54,6 +95,8 @@ int psp_mem_init(void) {
     psp_mem.vram    = (uint8_t *)calloc(1, PSP_VRAM_SIZE);
     psp_mem.scratch = (uint8_t *)calloc(1, PSP_SCRATCH_SIZE);
     if (!psp_mem.ram || !psp_mem.vram || !psp_mem.scratch) {
+        fprintf(stderr, "psp_mem_init: ram=%p vram=%p scratch=%p\n",
+                (void *)psp_mem.ram, (void *)psp_mem.vram, (void *)psp_mem.scratch);
         psp_mem_free();
         return -1;
     }
@@ -81,6 +124,9 @@ int psp_mem_map_module(uint32_t base, uint32_t size) {
     return 0;
 }
 
+static void (*g_vram_hook)(uint32_t off, uint32_t size);
+void psp_mem_set_vram_hook(void (*fn)(uint32_t off, uint32_t size)) { g_vram_hook = fn; }
+
 void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     /* Collapse the three cache-behaviour mirrors onto one backing store. */
     const uint32_t a = addr & PSP_ADDR_MASK;
@@ -101,6 +147,7 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     if (a >= PSP_VRAM_BASE && a < PSP_VRAM_BASE + PSP_VRAM_SIZE) {
         uint32_t off = a - PSP_VRAM_BASE;
         if (off + size > PSP_VRAM_SIZE) return NULL;
+        if (g_vram_hook) g_vram_hook(off, size ? size : 1);
         return psp_mem.vram + off;
     }
     if (a >= PSP_SCRATCH_BASE && a < PSP_SCRATCH_BASE + PSP_SCRATCH_SIZE) {
@@ -114,7 +161,22 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
 /* Reads of unmapped memory return 0 and are counted. Silently returning 0 is
  * what hardware roughly does, but a recompiled game should never be doing it
  * in a steady state — the counter is how you notice. */
+/* Main RAM is where nearly every load and store of the recompiled code goes:
+ * answer it before the general region walk (same mirror mask, same bounds;
+ * a module mapped separately is checked first there, so only when none is). */
+#define RAM_FAST_READ(TYPE)                                                     \
+    {                                                                           \
+        const uint32_t off_ = (addr & PSP_ADDR_MASK) - PSP_RAM_BASE;            \
+        if (!g_module_size && off_ <= PSP_RAM_SIZE - (uint32_t)sizeof(TYPE)) {  \
+            TYPE v_;                                                            \
+            memcpy(&v_, psp_mem.ram + off_, sizeof v_);                         \
+            return v_;                                                          \
+        }                                                                       \
+    }
+
 #define READ_BODY(TYPE)                              \
+    if (g_rwatch_n) note_read(addr, (uint32_t)sizeof(TYPE)); \
+    RAM_FAST_READ(TYPE)                              \
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 0, (int)sizeof(TYPE)); return 0; }      \
     TYPE v;                                          \
@@ -127,9 +189,16 @@ uint32_t psp_read32(uint32_t addr) { READ_BODY(uint32_t) }
 float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
 
 #define WRITE_BODY(TYPE)                             \
-    void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
+    void *p;                                         \
+    {                                                \
+        const uint32_t off_ = (addr & PSP_ADDR_MASK) - PSP_RAM_BASE;           \
+        if (!g_module_size && off_ <= PSP_RAM_SIZE - (uint32_t)sizeof(TYPE))   \
+            p = psp_mem.ram + off_;                                            \
+        else p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE));                    \
+    }                                                \
     if (!p) { bad_access(addr, 1, (int)sizeof(TYPE)); return; }         \
-    note_write(addr, (uint32_t)sizeof(TYPE));                    \
+    if (g_wwatch || g_wtrace) { uint32_t v_ = 0; memcpy(&v_, &val, sizeof(TYPE) < 4 ? sizeof(TYPE) : 4); \
+      note_write(addr, (uint32_t)sizeof(TYPE), v_); }            \
     memcpy(p, &val, sizeof(TYPE));
 
 void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }

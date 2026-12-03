@@ -9,6 +9,11 @@
  *   0x08000000-0x09FFFFFF   main RAM    (32 MB on PSP-2000+, 24 MB usable
  *                                        on PSP-1000 where it ends at 0x09FFFFFF
  *                                        but only 0x087FFFFF is user memory)
+ *   0x0A000000-0x0BFFFFFF   host RAM    (32 MB more, not the console's: the
+ *                                        game's heap still ends at 0x0A000000;
+ *                                        the host keeps data of its own here --
+ *                                        replacement models -- that the game
+ *                                        and the GE reach like any RAM)
  *
  * Each region is mirrored at three segment bases, which differ only in cache
  * behaviour — irrelevant to us, so we fold them together:
@@ -34,7 +39,8 @@ extern "C" {
 #define PSP_VRAM_BASE       0x04000000u
 #define PSP_VRAM_SIZE       0x00200000u  /* 2 MB */
 #define PSP_RAM_BASE        0x08000000u
-#define PSP_RAM_SIZE        0x02000000u  /* 32 MB */
+#define PSP_RAM_SIZE        0x08000000u  /* 128 MB: the console's 32, then the host's 96 (above); the GE addresses up to 0x0FFFFFFF */
+#define PSP_HOST_RAM_BASE   0x0A000000u  /* the host's part: up to PSP_RAM_BASE + PSP_RAM_SIZE */
 
 typedef struct {
     uint8_t *ram;        /* PSP_RAM_SIZE bytes */
@@ -63,18 +69,45 @@ int psp_mem_map_module(uint32_t base, uint32_t size);
  * rejected rather than silently truncated. */
 void *psp_mem_ptr(uint32_t addr, uint32_t size);
 
+/* Called by psp_mem_ptr for every VRAM access, before the pointer is handed
+ * out, with the VRAM offset and size. Every CPU load and store of the
+ * recompiled code and every HLE copy goes through psp_mem_ptr, so a GPU
+ * backend whose render targets run ahead of emulated VRAM can make exactly
+ * the bytes being touched current here -- lazily, instead of flushing all of
+ * VRAM at every GE sync. NULL (the default) = no hook. */
+void psp_mem_set_vram_hook(void (*fn)(uint32_t off, uint32_t size));
+
 /* The PSP is little-endian and so is every host we target, so these are plain
  * loads once the address is resolved. Unmapped accesses return 0 / are dropped
  * and bump psp_mem_bad_access — a recompiled game that starts faulting here is
  * telling you the analysis missed something, so it is counted, not ignored. */
 extern uint64_t psp_mem_bad_access;
 void psp_mem_watch_write(uint32_t addr);
+/* Called once, at the first out-of-range access (a host can dump memory). */
+void psp_mem_set_first_bad_hook(void (*fn)(uint32_t addr));
+/* Called on every unmapped access (the host dedupes / logs). */
+void psp_mem_set_bad_hook(void (*fn)(uint32_t addr, int write, int width));
 int psp_mem_watch_hits(void);
+/* Called on each reported watch hit (after the line is printed): a host can
+ * add context, e.g. which recompiled functions are on the stack. */
+void psp_mem_set_watch_hook(void (*fn)(uint32_t addr, uint32_t value));
+/* Reads: up to four watched words (0 clears them all); the hook gets the
+ * watched address and the address read, on every hit (the host dedupes). */
+void psp_mem_watch_read(uint32_t addr);
+/* Every guest write goes to fn while it is set (NULL = off). */
+void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value));
+void psp_mem_set_read_watch_hook(void (*fn)(uint32_t watched, uint32_t addr));
 
 uint8_t  psp_read8 (uint32_t addr);
 uint16_t psp_read16(uint32_t addr);
 uint32_t psp_read32(uint32_t addr);
 float    psp_read_f32(uint32_t addr);
+/* Frame-timing reads at 30 fps (allegrexrecomp emit --fps30): defined by the
+ * host; a read of the game's timing state gets the value a 30 fps game sees. */
+uint32_t psp_fps30_read32(uint32_t addr);
+float    psp_fps30_read_f32(uint32_t addr);
+void     psp_fps30_begin(void);
+void     psp_fps30_end(void);
 
 void psp_write8 (uint32_t addr, uint8_t  val);
 void psp_write16(uint32_t addr, uint16_t val);

@@ -1,16 +1,12 @@
 /* Crypto tests — published standard vectors only.
  *
- * These are the foundation the whole decryption path stands on, so they are
- * checked against the primary sources rather than against another
- * implementation: FIPS-197 for the AES block cipher, NIST SP 800-38A for CBC
- * mode, and RFC 4493 for CMAC. No PSP key material and no game data is
- * involved — this suite proves the primitives are right *before* they are ever
- * pointed at a module, so that when decryption later fails, the primitives are
- * already ruled out.
+ * The save cipher (src/hle/chnnlsv.c) stands on these, so they are checked
+ * against the primary sources rather than against another implementation:
+ * FIPS-197 for the AES block cipher, NIST SP 800-38A for CBC mode. No PSP key
+ * material and no game data is involved.
  */
 
 #include "crypto/aes.h"
-#include "crypto/cmac.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -127,7 +123,7 @@ static void test_cbc(void) {
                     "f69f2445df4f9b17ad2b417be66c3710",
            "SP 800-38A F.2.2 CBC-AES128 decrypt");
 
-    /* In-place operation: the KIRK path decrypts buffers in place, and a naive
+    /* In-place operation: the save cipher decrypts buffers in place, and a naive
      * CBC implementation corrupts the chain when in == out. */
     memcpy(out, ct, 64);
     aes_cbc_decrypt(&ctx, iv, out, out, 64);
@@ -137,59 +133,21 @@ static void test_cbc(void) {
                     "f69f2445df4f9b17ad2b417be66c3710",
            "CBC decrypt in place");
 
-    /* A zero IV is what KIRK uses; make sure the degenerate case works. */
+    /* A zero IV is what the save cipher uses; make sure the degenerate case works. */
     uint8_t zero_iv[16] = { 0 };
     aes_cbc_encrypt(&ctx, zero_iv, pt, out, 16);
     aes_cbc_decrypt(&ctx, zero_iv, out, out, 16);
     CHECK(memcmp(out, pt, 16) == 0, "CBC round-trips with a zero IV");
 }
 
-/* ---- RFC 4493: AES-CMAC -------------------------------------------------- */
-
-static void test_cmac(void) {
-    uint8_t key[16], msg[64], mac[16];
-    unhex("2b7e151628aed2a6abf7158809cf4f3c", key, sizeof key);
-    unhex("6bc1bee22e409f96e93d7e117393172a"
-          "ae2d8a571e03ac9c9eb76fac45af8e51"
-          "30c81c46a35ce411e5fbc1191a0a52ef"
-          "f69f2445df4f9b17ad2b417be66c3710", msg, sizeof msg);
-
-    /* The four RFC 4493 examples cover both padding paths: lengths 0 and 40
-     * take the 0x80-pad / K2 branch, lengths 16 and 64 take the K1 branch.
-     * Getting the branch condition backwards passes one pair and fails the
-     * other, which is why both are here. */
-    aes_cmac(key, 128, msg, 0, mac);
-    expect(mac, 16, "bb1d6929e95937287fa37d129b756746", "RFC 4493 example 1 (len 0)");
-
-    aes_cmac(key, 128, msg, 16, mac);
-    expect(mac, 16, "070a16b46b4d4144f79bdd9dd04a287c", "RFC 4493 example 2 (len 16)");
-
-    aes_cmac(key, 128, msg, 40, mac);
-    expect(mac, 16, "dfa66747de9ae63030ca32611497c827", "RFC 4493 example 3 (len 40)");
-
-    aes_cmac(key, 128, msg, 64, mac);
-    expect(mac, 16, "51f0bebf7e3b9d92fc49741779363cfe", "RFC 4493 example 4 (len 64)");
-
-    /* Flipping one message bit must change the MAC — the check that the CMAC
-     * is actually reading the whole message. */
-    uint8_t mac2[16];
-    msg[0] ^= 0x01;
-    aes_cmac(key, 128, msg, 64, mac2);
-    CHECK(!cmac_equal(mac, mac2), "CMAC changes when the message changes");
-    msg[0] ^= 0x01;
-
-    CHECK(cmac_equal(mac, mac), "cmac_equal accepts identical MACs");
-}
-
 int main(void) {
     test_fips197();
     test_cbc();
-    test_cmac();
 
     if (failures) {
         printf("\n%d check(s) failed\n", failures);
         return 1;
     }
-    printf("all crypto checks passed (FIPS-197, SP 800-38A, RFC 4493)\n");
+    printf("all crypto checks passed (FIPS-197, SP 800-38A)\n");
     return 0;
 }

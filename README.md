@@ -73,7 +73,6 @@ We don't shy away from hard problems. We just break them into smaller ones.
 psprecomp/
 ├── tools/allegrexrecomp/     # Analysis & recompilation pipeline
 │   ├── container.c           # ISO9660 / PBP / ~PSP / ~SCE / ELF-PRX peeling
-│   ├── keys.c                # KIRK AES-CBC decrypt, per-tag key selection
 │   ├── decode.c              # Allegrex decoder: MIPS32r2 + COP1 + VFPU
 │   ├── analyze.c             # Function discovery (fixpoint; jump tables, exports)
 │   ├── emit.c                # Allegrex → readable C, one psp_func_<addr> each
@@ -111,9 +110,9 @@ psprecomp/
               (ISO9660 · PBP)      (a ~PSP-wrapped PRX)     stack down to a module
                   │
                   ▼
-          ┌────────────────────┐   KIRK AES + the published per-tag key set;
-          │  decrypt           │   ~PSP  ──►  a plain ELF32 MIPS PRX
-          └────────────────────┘
+          ┌────────────────────┐   ~PSP  ──►  a plain ELF32 MIPS PRX,
+          │  decrypt           │   with another tool (psprecomp does
+          └────────────────────┘   not decrypt modules)
                   │
                   ▼
           ┌────────────────────┐   decode Allegrex, discover functions
@@ -198,7 +197,6 @@ program, and both producing plausible values rather than visible failures:
 |----------|---------------|
 | **[Architecture](docs/ARCHITECTURE.md)** | Allegrex overview, pipeline stages, memory model |
 | **[Containers](docs/CONTAINERS.md)** | ISO9660 → PBP → `~PSP` → PRX, and how to identify each |
-| **[Decryption](docs/DECRYPT.md)** | KIRK, key tags, and supplying your own key material |
 | **[Recompiler](docs/RECOMPILER.md)** | Discovery, emission, delay slots, jump tables |
 | **[VFPU](docs/VFPU.md)** | Register aliasing, prefix instructions, matrix layout |
 | **[Oracle](docs/ORACLE.md)** | How emulators are used as references without being linked |
@@ -231,7 +229,6 @@ allegrexrecomp dis     <file> [addr] [count]     disassemble Allegrex code
 allegrexrecomp cover   <file>                    decode-coverage report
 allegrexrecomp funcs   <file> [--list]           function discovery report
 allegrexrecomp emit    <file> <outdir> [prefix]  generate C
-allegrexrecomp decrypt <file> [--keys <path>]    peel a ~PSP module
 ```
 
 `info` accepts anything in the stack — a disc image, a PBP, a `~PSP` or `~SCE`
