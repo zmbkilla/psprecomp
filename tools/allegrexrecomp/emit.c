@@ -32,7 +32,13 @@ typedef struct {
     int nsw;
     const uint32_t *fps30_load, *fps30_call;   /* emit_opts: frame-timing reads at 30 fps */
     int nfps30_load, nfps30_call;
-    int *scc;              /* per function index: tail-call cycle id, 0 = none (see compute_tail_cycles) */
+    const uint32_t *count_at;  /* emit_opts: counted instructions, sorted */
+    int ncount;
+    uint8_t *count_done;       /* per count site: a counter was emitted */
+    const uint32_t *site_load;  /* emit_opts: loads whose value the host gives (--siteload) */
+    int nsite_load;
+    int hook_all;          /* emit_opts: every function but cycle members gets a hook slot */
+    int *scc;            /* per function index: tail-call cycle id, 0 = none (see compute_tail_cycles) */
     int has_entry_switch;  /* the current body re-enters its entry switch on a computed jump */
 } ectx;
 
@@ -106,6 +112,20 @@ static int in_list(const uint32_t *v, int n, uint32_t a) {
     return 0;
 }
 
+/* --count: a counter in front of a listed instruction. */
+static void count_emit(ectx *c, uint32_t a, const char *ind) {
+    int lo = 0, hi = c->ncount - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (c->count_at[mid] == a) {
+            fprintf(c->out, "%spsp_count_hit(%du, 0x%08Xu);\n", ind, mid, a);
+            if (c->count_done) c->count_done[mid] = 1;
+            return;
+        }
+        if (c->count_at[mid] < a) lo = mid + 1; else hi = mid - 1;
+    }
+}
+
 /* Emit a call to whatever lives at a static target. */
 static void emit_static_call(ectx *c, uint32_t target) {
     if (is_import(c->an, target)) {
@@ -169,6 +189,14 @@ static const a_func *func_at(const a_analysis *an, uint32_t addr) {
 static int is_hooked(const ectx *c, uint32_t addr) {
     for (int h = 0; h < c->nhooks; h++) if (c->hooks[h] == addr) return 1;
     return 0;
+}
+
+/* Functions with a run-time hook slot: those listed in --hooks (kept out of
+ * tail-call cycles), and with --hook-all every other one but cycle members
+ * (a cycle member's entry is also re-entered by the drain, past any hook). */
+static int has_hook_slot(const ectx *c, const a_func *fn) {
+    if (is_hooked(c, fn->addr)) return 1;
+    return c->hook_all && !(c->scc && c->scc[fn - c->an->funcs]);
 }
 
 /* The function index an emitted tail transfer from `owner` to `t` would call,
@@ -566,6 +594,8 @@ static int emit_vfpu_pfx_group(ectx *c, uint32_t a0, uint32_t owner, uint32_t *l
 
     for (int i = 1; i < np; i++) comment(c, &pre[i]);
     comment(c, &op);
+    for (int i = 0; i < np; i++) count_emit(c, pre[i].addr, "    ");
+    count_emit(c, op.addr, "    ");
     char e[160];
     fprintf(f, "    if (!psp_vfpu_pfx_any) {");
     if (!nosrc) for (int i = 0; i < n; i++) { src_c(e, sizeof e, &S[i]); fprintf(f, " const float _a%d = %s;", i, e); }
@@ -654,6 +684,7 @@ static void emit_simple_one(ectx *c, const a_insn *in, const char *ind);
 /* An instruction, or -- with a switch (--switches) -- the original and its
  * alternative, chosen at run time by psp_switch[id]. */
 static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
+    count_emit(c, in->addr, ind);
     const int s = switch_at(c, in->addr);
     if (s < 0) { emit_simple_one(c, in, ind); return; }
     a_insn alt;
@@ -836,6 +867,9 @@ static void emit_simple_one(ectx *c, const a_insn *in, const char *ind) {
         fprintf(f, "%s%s = psp_read16(%s + %d);\n", ind, rt, rs, in->imm); return;
     case A_LW: case A_LL:
         if (DEST_ZERO(in->rt)) { fprintf(f, "%s;  /* result to $zero discarded */\n", ind); return; }
+        if (in_list(c->site_load, c->nsite_load, in->addr)) {
+            fprintf(f, "%s%s = psp_site_read32(0x%08Xu, %s + %d);\n", ind, rt, in->addr, rs, in->imm); return;
+        }
         fprintf(f, "%s%s = %s(%s + %d);\n", ind, rt,
                 in_list(c->fps30_load, c->nfps30_load, in->addr) ? "psp_fps30_read32" : "psp_read32", rs, in->imm); return;
     case A_LWL:
@@ -876,6 +910,9 @@ static void emit_simple_one(ectx *c, const a_insn *in, const char *ind) {
         if (DEST_ZERO(in->rt)) { fprintf(f, "%s;  /* result to $zero discarded */\n", ind); return; }
         fprintf(f, "%s%s = psp_cpu.fcr31;\n", ind, rt); return;
     case A_LWC1:
+        if (in_list(c->site_load, c->nsite_load, in->addr)) {
+            fprintf(f, "%spsp_cpu.f[%u] = psp_site_read_f32(0x%08Xu, %s + %d);\n", ind, in->ft, in->addr, rs, in->imm); return;
+        }
         fprintf(f, "%spsp_cpu.f[%u] = %s(%s + %d);\n", ind, in->ft,
                 in_list(c->fps30_load, c->nfps30_load, in->addr) ? "psp_fps30_read_f32" : "psp_read_f32", rs, in->imm); return;
     case A_SWC1:
@@ -1372,6 +1409,7 @@ static void emit_function(ectx *c, const a_func *fn) {
         last_terminal = in.is_return || (in.is_indirect && !in.is_call) ||
                         (in.is_jump && !in.is_call);
         comment(c, &in);
+        if (in.is_branch || in.is_call || in.is_return || in.is_indirect || in.is_jump) count_emit(c, a, "    ");
 
         /* The delay-slot instruction, if this transfers control. */
         a_insn slot;
@@ -1604,17 +1642,16 @@ static void emit_function(ectx *c, const a_func *fn) {
 
     /* The real entry, plus one thunk per interior label so anything that can be
      * jumped to can also be dispatched to. */
-    int hooked = 0;
-    for (int h = 0; h < c->nhooks; h++) if (c->hooks[h] == fn->addr) hooked = 1;
-    if (hooked) {
-        /* A hooked function: the hook (if one is registered at run time)
-         * receives the original and decides what runs. */
+    if (has_hook_slot(c, fn)) {
+        /* A hookable function: its hook (if one is set at run time, see
+         * psp_hook_slot) receives the original and decides what runs. */
+        fprintf(f, "static psp_hook_fn psp_hk_%08X;\n", fn->addr);
         fprintf(f, "static void psp_orig_%08X(void) { psp_body_%08X(0x%08Xu); }\n",
                 fn->addr, fn->addr, fn->addr);
         fprintf(f, "void psp_func_%08X(void) {\n"
-                   "    psp_hook_fn h_ = psp_hook_find(0x%08Xu);\n"
-                   "    if (h_) h_(psp_orig_%08X); else psp_orig_%08X();\n"
-                   "}\n", fn->addr, fn->addr, fn->addr, fn->addr);
+                   "    const psp_hook_fn h_ = psp_hk_%08X;\n"
+                   "    if (h_) { psp_hook_addr = 0x%08Xu; h_(psp_orig_%08X); } else psp_body_%08X(0x%08Xu);\n"
+                   "}\n", fn->addr, fn->addr, fn->addr, fn->addr, fn->addr, fn->addr);
     } else if (c->scc && c->scc[c->func - an->funcs]) {
         /* A tail-call cycle member: entering it runs the cycle to its end
          * (see compute_tail_cycles); psp_step_X is one pass, for the drain. */
@@ -1813,6 +1850,10 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     c.sw_addr = o->sw_addr; c.sw_word = o->sw_word; c.sw_id = o->sw_id; c.nsw = o->nsw;
     c.fps30_load = o->fps30_load; c.nfps30_load = o->nfps30_load;
     c.fps30_call = o->fps30_call; c.nfps30_call = o->nfps30_call;
+    c.count_at = o->count_at; c.ncount = o->ncount;
+    c.site_load = o->site_load; c.nsite_load = o->nsite_load;
+    c.hook_all = o->hook_all;
+    c.count_done = o->ncount ? (uint8_t *)calloc((size_t)o->ncount, 1) : NULL;
     c.scc = NULL;
     compute_tail_cycles(&c);
     /* Tail transfers inside a cycle: see compute_tail_cycles. */
@@ -1834,7 +1875,6 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     for (int i = 0; c.scc && i < an->nfuncs; i++)
         if (c.scc[i]) fprintf(f, "    case 0x%08Xu: psp_step_%08X(); break;\n", an->funcs[i].addr, an->funcs[i].addr);
     fprintf(f, "    default: psp_dispatch(t); break;\n    }\n}\n");
-    free(c.scc);
 
     /* Registration */
     fprintf(f,
@@ -1846,6 +1886,13 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     for (int i = 0; i < an->nfuncs; i++)
         fprintf(f, "    psp_register(0x%08Xu, psp_func_%08X);\n",
                 an->funcs[i].addr, an->funcs[i].addr);
+    /* Hook slots (--hooks, --hook-all), so psp_hook_set reaches them. */
+    for (int i = 0; i < an->nfuncs; i++)
+        if (has_hook_slot(&c, &an->funcs[i]))
+            fprintf(f, "    psp_hook_slot(0x%08Xu, &psp_hk_%08X);\n",
+                    an->funcs[i].addr, an->funcs[i].addr);
+    free(c.scc);
+    c.scc = NULL;
     /* Import thunks too: a game can take the address of a firmware function
      * and call it through a pointer (observed: jalr to 0x08DFCE84). */
     for (int i = 0; i < an->nimports; i++)
@@ -1865,6 +1912,15 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     free(c.is_slot);
     free(c.entries);
     fclose(f);
+
+    if (c.ncount) {
+        int done = 0;
+        for (int i = 0; i < c.ncount; i++) done += c.count_done && c.count_done[i];
+        printf("count:      %d of %d sites have a counter\n", done, c.ncount);
+        for (int i = 0, shown = 0; i < c.ncount && shown < 40; i++)
+            if (!c.count_done || !c.count_done[i]) { printf("  no counter (not emitted code): 0x%08X\n", c.count_at[i]); shown++; }
+        free(c.count_done);
+    }
 
     printf("wrote %s/%s_funcs.c   (%d functions, %d interior entries)\n",
            o->outdir, o->prefix, an->nfuncs, c.nentries);

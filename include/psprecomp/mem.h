@@ -108,6 +108,16 @@ uint32_t psp_fps30_read32(uint32_t addr);
 float    psp_fps30_read_f32(uint32_t addr);
 void     psp_fps30_begin(void);
 void     psp_fps30_end(void);
+/* Execution counts of chosen instructions (allegrexrecomp emit --count FILE):
+ * the k-th listed site calls psp_count_hit(k, its address) each time it runs. */
+#define PSP_COUNT_MAX 16384
+extern uint64_t psp_count_n[PSP_COUNT_MAX];
+extern uint32_t psp_count_addr[PSP_COUNT_MAX];
+void psp_count_hit(uint32_t k, uint32_t addr);
+/* Loads whose value the host gives (allegrexrecomp emit --siteload): defined
+ * by the host; site is the load's own address, addr the address it reads. */
+uint32_t psp_site_read32(uint32_t site, uint32_t addr);
+float    psp_site_read_f32(uint32_t site, uint32_t addr);
 
 void psp_write8 (uint32_t addr, uint8_t  val);
 void psp_write16(uint32_t addr, uint16_t val);

@@ -64,6 +64,13 @@ void psp_trace_watch(uint32_t addr, void (*fn)(uint32_t));
  * For a port's deliberate, documented changes to game behaviour. */
 typedef void (*psp_hook_fn)(void (*original)(void));
 void        psp_hook_set(uint32_t addr, psp_hook_fn fn);
+/* allegrexrecomp emit --hook-all: every function (but tail-call cycle members)
+ * has its own hook pointer, registered here by psp_recomp_register, so any of
+ * them can be hooked at run time. psp_hook_addr is the function whose hook is
+ * being entered (set just before the hook runs: read it first thing). */
+void        psp_hook_slot(uint32_t addr, psp_hook_fn *slot);
+int         psp_hook_hookable(uint32_t addr);
+extern uint32_t psp_hook_addr;
 
 /* Run-time switches for instructions emitted with an alternative
  * (allegrexrecomp emit --switches): non-zero = the alternative runs. The host

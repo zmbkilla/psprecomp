@@ -31,7 +31,7 @@ static int usage(void) {
         "  allegrexrecomp dis     <file> [start-addr] [count]\n"
         "  allegrexrecomp cover   <file>\n"
         "  allegrexrecomp funcs   <file> [--list]\n"
-        "  allegrexrecomp emit    <file> <outdir> [prefix] [--hooks FILE] [--fixes FILE] [--fps30 FILE]\n"
+        "  allegrexrecomp emit    <file> <outdir> [prefix] [--hooks FILE] [--fixes FILE] [--fps30 FILE] [--count FILE] [--siteload FILE] [--hook-all]\n"
         "\n"
         "Accepts .iso disc images, PBP containers, ~PSP / ~SCE wrappers,\n"
         "ELF/PRX modules, and raw binaries.\n"
@@ -776,8 +776,36 @@ static int read_fps30_file(const char *path, uint32_t *load, int *nload, uint32_
     return 0;
 }
 
+/* --count FILE: one instruction address per line ("0xADDR", anything after
+ * it and '#' comments ignored); sorted and deduplicated into v. Returns the
+ * count, or -1 on error. */
+static int cmp_u32(const void *x, const void *y) {
+    const uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    return a < b ? -1 : a > b;
+}
+static int read_count_file(const char *path, uint32_t *v, int max) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "%s: cannot open\n", path); return -1; }
+    char line[256];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *h = strchr(line, '#');
+        if (h) *h = 0;
+        unsigned long a = 0;
+        if (sscanf(line, " %lx", &a) != 1) continue;
+        if (n == max) { fprintf(stderr, "%s: more than %d sites\n", path, max); fclose(f); return -1; }
+        v[n++] = (uint32_t)a;
+    }
+    fclose(f);
+    qsort(v, (size_t)n, sizeof *v, cmp_u32);
+    int m = 0;
+    for (int i = 0; i < n; i++) if (!m || v[m - 1] != v[i]) v[m++] = v[i];
+    return m;
+}
+
 static int cmd_emit(const char *path, const char *outdir, const char *prefix,
-                    const char *hooks_path, const char *fixes_path, const char *switches_path, const char *fps30_path) {
+                    const char *hooks_path, const char *fixes_path, const char *switches_path, const char *fps30_path,
+                    const char *count_path, const char *siteload_path, int hook_all) {
     psp_blob b;
     elf_info e;
     a_analysis an;
@@ -856,7 +884,19 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
     o.fps30_load = f30_load; o.nfps30_load = nf30l;
     o.fps30_call = f30_call; o.nfps30_call = nf30c;
     if (nf30l || nf30c) printf("fps30:      %d loads, %d calls\n", nf30l, nf30c);
+    static uint32_t count_at[16384];
+    const int ncount = count_path ? read_count_file(count_path, count_at, 16384) : 0;
+    if (ncount < 0) return 1;
+    o.count_at = count_at; o.ncount = ncount;
+    if (ncount) printf("count:      %d sites\n", ncount);
+    static uint32_t site_load[1024];
+    const int nsite = siteload_path ? read_count_file(siteload_path, site_load, 1024) : 0;
+    if (nsite < 0) return 1;
+    o.site_load = site_load; o.nsite_load = nsite;
+    if (nsite) printf("siteload:   %d loads\n", nsite);
+    o.hook_all = hook_all;
     if (nhook) printf("hooks:      %d\n", nhook);
+    if (hook_all) printf("hook-all:   on\n");
 
     printf("module:     %s\n", module);
     printf("functions:  %d\n", an.nfuncs);
@@ -893,15 +933,19 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "funcs"))   return cmd_funcs(argv[2], argc > 3 && !strcmp(argv[3], "--list"));
     if (!strcmp(cmd, "emit")) {
         if (argc < 4) return usage();
-        const char *prefix = NULL, *hooks = NULL, *fixes = NULL, *switches = NULL, *fps30 = NULL;
+        const char *prefix = NULL, *hooks = NULL, *fixes = NULL, *switches = NULL, *fps30 = NULL, *count = NULL, *siteload = NULL;
+        int hook_all = 0;
         for (int i = 4; i < argc; i++) {
             if (!strcmp(argv[i], "--hooks") && i + 1 < argc) hooks = argv[++i];
             else if (!strcmp(argv[i], "--switches") && i + 1 < argc) switches = argv[++i];
             else if (!strcmp(argv[i], "--fixes") && i + 1 < argc) fixes = argv[++i];
             else if (!strcmp(argv[i], "--fps30") && i + 1 < argc) fps30 = argv[++i];
+            else if (!strcmp(argv[i], "--count") && i + 1 < argc) count = argv[++i];
+            else if (!strcmp(argv[i], "--siteload") && i + 1 < argc) siteload = argv[++i];
+            else if (!strcmp(argv[i], "--hook-all")) hook_all = 1;
             else if (!prefix) prefix = argv[i];
         }
-        return cmd_emit(argv[2], argv[3], prefix, hooks, fixes, switches, fps30);
+        return cmd_emit(argv[2], argv[3], prefix, hooks, fixes, switches, fps30, count, siteload, hook_all);
     }
     if (!strcmp(cmd, "extract")) {
         if (argc < 5) return usage();

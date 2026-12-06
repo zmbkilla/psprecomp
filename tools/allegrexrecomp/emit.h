@@ -52,6 +52,18 @@ typedef struct {
      * the host can give that one read or call the timing a 30 fps game sees. */
     const uint32_t *fps30_load, *fps30_call;
     int             nfps30_load, nfps30_call;
+    /* Counted instructions (allegrexrecomp emit --count), sorted: the k-th
+     * calls psp_count_hit(k, addr) each time it runs (mem.h). */
+    const uint32_t *count_at;
+    int             ncount;
+    /* Loads whose value the host gives (allegrexrecomp emit --siteload):
+     * lw / lwc1 at site_load[] read through psp_site_read32 / _f32(site, addr). */
+    const uint32_t *site_load;
+    int             nsite_load;
+    /* allegrexrecomp emit --hook-all: every function but tail-call cycle
+     * members gets a hook slot (psp_hook_slot, dispatch.h), as --hooks gives
+     * the listed ones, so a plugin can hook any of them at run time. */
+    int             hook_all;
 } emit_opts;
 
 /* Emit <outdir>/<prefix>_funcs.c, <prefix>_funcs.h and <prefix>_imports.c.

@@ -116,13 +116,50 @@ static int g_nhooks;
 
 uint8_t psp_switch[32];
 
+/* --hook-all: each function's own hook pointer, registered by the generated
+ * psp_recomp_register (open addressing; 2^18 entries for ~90k functions). */
+#define SLOT_BITS 18
+static struct { uint32_t addr; psp_hook_fn *slot; } g_slots[1u << SLOT_BITS];
+static int g_nslots;
+uint32_t psp_hook_addr;
+
+static uint32_t slot_index(uint32_t addr) {
+    uint32_t h = (addr >> 2) * 2654435761u;
+    return h >> (32 - SLOT_BITS);
+}
+
+static psp_hook_fn *slot_of(uint32_t addr) {
+    if (!g_nslots || !addr) return NULL;
+    for (uint32_t i = slot_index(addr);; i = (i + 1) & ((1u << SLOT_BITS) - 1)) {
+        if (!g_slots[i].addr) return NULL;
+        if (g_slots[i].addr == addr) return g_slots[i].slot;
+    }
+}
+
+void psp_hook_slot(uint32_t addr, psp_hook_fn *slot) {
+    if (!addr || g_nslots >= (1 << SLOT_BITS) - (1 << SLOT_BITS) / 4) return;
+    uint32_t i = slot_index(addr);
+    while (g_slots[i].addr && g_slots[i].addr != addr) i = (i + 1) & ((1u << SLOT_BITS) - 1);
+    if (!g_slots[i].addr) g_nslots++;
+    g_slots[i].addr = addr;
+    g_slots[i].slot = slot;
+    for (int k = 0; k < g_nhooks; k++)            /* set before the slots were known */
+        if (g_hooks[k].addr == addr) *slot = g_hooks[k].fn;
+}
+
+int psp_hook_hookable(uint32_t addr) { return slot_of(addr) != NULL; }
+
 void psp_hook_set(uint32_t addr, psp_hook_fn fn) {
+    psp_hook_fn *s = slot_of(addr);
+    if (s) *s = fn;
     for (int i = 0; i < g_nhooks; i++)
         if (g_hooks[i].addr == addr) { g_hooks[i].fn = fn; return; }
     if (g_nhooks < MAX_HOOKS) { g_hooks[g_nhooks].addr = addr; g_hooks[g_nhooks].fn = fn; g_nhooks++; }
 }
 
 psp_hook_fn psp_hook_find(uint32_t addr) {
+    psp_hook_fn *s = slot_of(addr);
+    if (s) return *s;
     for (int i = 0; i < g_nhooks; i++) if (g_hooks[i].addr == addr) return g_hooks[i].fn;
     return NULL;
 }

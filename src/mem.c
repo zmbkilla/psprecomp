@@ -26,6 +26,14 @@ void psp_mem_set_watch_hook(void (*fn)(uint32_t addr, uint32_t value)) { g_watch
 static void (*g_wtrace)(uint32_t addr, uint32_t width, uint32_t value);
 void psp_mem_trace_writes(void (*fn)(uint32_t addr, uint32_t width, uint32_t value)) { g_wtrace = fn; }
 
+uint64_t psp_count_n[PSP_COUNT_MAX];
+uint32_t psp_count_addr[PSP_COUNT_MAX];
+void psp_count_hit(uint32_t k, uint32_t addr) {
+    if (k >= PSP_COUNT_MAX) return;
+    psp_count_n[k]++;
+    psp_count_addr[k] = addr;
+}
+
 static void note_write(uint32_t addr, uint32_t width, uint32_t value) {
     if (g_wtrace) g_wtrace(addr, width, value);
     if (!g_wwatch || addr + width <= g_wwatch || addr > g_wwatch) return;
